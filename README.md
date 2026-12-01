@@ -18,7 +18,7 @@ The platform is composed of the following modules:
 - **CAN DBC Network Configuration** — a DBC file (`data/carla.dbc`) that defines the message IDs, signal encoding, and transmission periods for the virtual network. It is the single source of truth for the CAN message schema used across all modules.
 - **CARLA Client Module** (`CARLA_client_module.py`) — connects to the CARLA simulator server, spawns the ego vehicle, and attaches the sensors used in the simulation: collision, GNSS, IMU, lane invasion, and radar.
 - **Vehicle Controls Module** (`vehicle_controls_module.py`) — captures keyboard inputs and translates them into CAN frames according to the DBC schema, publishing them onto `vcan0` to control the simulated vehicle.
-- **Cyberattacks Module** (`cyberattacks_module.py`) — injects malicious CAN frames onto the bus. Supports Denial-of-Service (DoS) flooding and reverse-engineering-based feature spoofing (e.g. forcing hand brake or lights).
+- **Cyberattacks Module** (`cyberattacks_module.py`) — injects malicious CAN frames onto the bus. Supports Denial-of-Service (DoS) flooding, reverse-engineering-based feature spoofing (e.g. forcing hand brake or lights), and three additional attack models mapped to the CIA triad: Fake Data Fabrication (integrity), ECU Functionality Disabling (availability), and a passive Sensitive Information Sniffing attack (confidentiality).
 - **Intrusion Detection Module** (`intrusion_detection_module.py`) — listens to `vcan0` in real time and applies statistical detection algorithms to identify anomalous traffic patterns and raise alerts.
 
 The network node modules (CARLA client, vehicle controls, cyberattacks and intrusion detection) run concurrently on a single machine, making experiments fully self-contained and reproducible. Each layer is also independently extensible — new attack types, detection algorithms, or vehicle configurations can be integrated by following the existing module structure.
@@ -49,7 +49,10 @@ yes-carla-can/
 │
 ├── attacks/                      # Attack algorithm implementations
 │   ├── denial_of_service.py      #   DoS flooding attack
-│   └── reverse_engineering.py    #   Feature spoofing via reverse-engineered CAN IDs
+│   ├── reverse_engineering.py    #   Feature spoofing via reverse-engineered CAN IDs
+│   ├── fake_data_payloads.py     #   Fabricated payloads for the Fake Data Fabrication attack (I1)
+│   ├── ecu_disabling.py          #   Neutralizing payloads for the ECU Functionality Disabling attack (A1)
+│   └── sniffing.py               #   Sensitive message catalog for the Information Sniffing attack (C3)
 │
 ├── can_network/                  # CAN network abstraction layer
 │   ├── dbc.py                    #   DBC loading, validation, and message definitions
@@ -391,19 +394,26 @@ The output should look like the following:
 ```bash
 CAN network attacks CLI
 usage: cyberattacks_module.py [-h]
-                              [--feature {hand_brake,doors,reverse,high_beam,internal_lights,low_beam,fog_lights,lights_off,position_lights,left_blink,right_blink,fuzzy,denial_of_service}]
-                              [--period PERIOD]
+                              [--feature {hand_brake,doors,reverse,high_beam,internal_lights,low_beam,fog_lights,lights_off,position_lights,left_blink,right_blink,fuzzy,denial_of_service,fake_data,ecu_disabling,sniffing}]
+                              [--period PERIOD] [--vcan VCAN]
+                              [--target TARGET] [--random-payload] [--dbc DBC]
+                              [--log-file LOG_FILE]
 
 Perform CAN network attacks.
 
 optional arguments:
   -h, --help            show this help message and exit
-  --feature {hand_brake,doors,reverse,high_beam,internal_lights,low_beam,fog_lights,lights_off,position_lights,left_blink,right_blink,fuzzy,denial_of_service}
-                        Feature to attack
+  --feature {hand_brake,doors,reverse,high_beam,internal_lights,low_beam,fog_lights,lights_off,position_lights,left_blink,right_blink,fuzzy,denial_of_service,fake_data,ecu_disabling,sniffing}
+                        Feature/attack to run
   --period PERIOD       Period between messages in seconds
+  --vcan VCAN           CAN interface for the attacker bus (default: vcan1)
+  --target TARGET       Target for 'fake_data' or 'ecu_disabling'
+  --random-payload      fake_data only: fabricate the payload with random bytes
+  --dbc DBC             sniffing only: DBC used to decode sensitive frames
+  --log-file LOG_FILE   sniffing only: append decoded readings as JSON lines
 ```
 
-This lists all available attacks. Attacks that correspond directly to a vehicle function (e.g., `hand_brake`, `doors`) are spoofing attacks targeting those features. You also need to specify `--period`, which defines the time interval between attack messages sent onto the virtual CAN network.
+This lists all available attacks. Attacks that correspond directly to a vehicle function (e.g., `hand_brake`, `doors`) are spoofing attacks targeting those features. You also need to specify `--period`, which defines the time interval between attack messages sent onto the virtual CAN network. The additional `fake_data`, `ecu_disabling`, and `sniffing` attacks are described in Experiments #3, #4, and #5.
 
 To perform the `hand_brake` spoofing attack, run the following command:
 
@@ -445,7 +455,62 @@ As a result, various vehicle functions are triggered without any keyboard input.
 
 As shown in the video, once the attack starts, vehicle functions such as doors and lights are activated randomly.
 
-## Experiment #3 — Intrusion Detection System (IDS)
+## Experiment #3 — Fake Data Fabrication attack (Integrity — I1)
+
+The fake data fabrication attack targets the **integrity** of the network. Instead of replaying a known-valid message (as the spoofing attacks do), it injects frames that carry a **legitimate CAN ID** — reused from the reverse-engineered mapping in `attacks/reverse_engineering.py` — but a **fabricated payload**. The frame still looks valid on the wire, so the receiving ECU acts on false information. The fabricated payloads are defined in `attacks/fake_data_payloads.py`.
+
+To run the attack against a single feature (for example, the hand brake ID `0x604`):
+
+```bash
+conda run --no-capture-output -n n4s_env python3 cyberattacks_module.py --feature fake_data --target hand_brake --period 0.05
+```
+
+Omit `--target` to rotate the fabrication across every feature that has fabricated payloads, or add `--random-payload` to replace the payload with random bytes (keeping the legitimate CAN ID and DLC):
+
+```bash
+conda run --no-capture-output -n n4s_env python3 cyberattacks_module.py --feature fake_data --period 0.05
+conda run --no-capture-output -n n4s_env python3 cyberattacks_module.py --feature fake_data --target reverse --random-payload --period 0.05
+```
+
+Because the CAN ID remains legitimate, this attack is harder to detect by ID-based rules than an unknown-ID injection — the anomaly is in the payload values, not the identifier.
+
+**Note:** To stop the attack, press `Ctrl+C` in the terminal where the command is running.
+
+## Experiment #4 — ECU Functionality Disabling attack (Availability — A1)
+
+The ECU functionality disabling attack targets the **availability** of a single vehicle function. Unlike the Denial-of-Service attack (which floods the whole bus with a high-priority ID), it injects one specific legitimate control message with a value that holds the targeted function in a neutral / off state, at a rate higher than the message's cycle time. Every legitimate update is overwritten before it can take effect, so the function becomes unavailable to the driver while the rest of the bus keeps working. The per-target neutralizing payloads are defined in `attacks/ecu_disabling.py`.
+
+The available targets are `throttle`, `steering`, `gear`, `reverse`, `hand_brake`, and `lights`. For example, to disable acceleration (the throttle is pinned to zero, so pressing the accelerator has no effect):
+
+```bash
+conda run --no-capture-output -n n4s_env python3 cyberattacks_module.py --feature ecu_disabling --target throttle --period 0.01
+```
+
+Use a small `--period` (e.g. `0.01`) so the injection rate exceeds the legitimate cycle time and reliably wins over the real ECU updates.
+
+**Note:** To stop the attack, press `Ctrl+C` in the terminal where the command is running.
+
+## Experiment #5 — Sensitive Information Sniffing attack (Confidentiality — C3)
+
+The sensitive information sniffing attack targets the **confidentiality** of the network. It is **passive**: the adversary only listens to the bus and never transmits a frame. Using the public DBC schema, it decodes every frame flagged as sensitive in `attacks/sniffing.py` and reconstructs privacy- and safety-relevant data — most notably the vehicle's live GPS position, plus motion dynamics and driver inputs.
+
+Because it listens rather than injects, this attack reads the victim bus `vcan0` by default (the injection attacks transmit on `vcan1`). To run it:
+
+```bash
+conda run --no-capture-output -n n4s_env python3 cyberattacks_module.py --feature sniffing
+```
+
+The module prints a live panel of the latest decoded sensitive readings, grouped by category (location, motion, driver, safety). To simulate data exfiltration, append each decoded reading as a JSON line to a file with `--log-file`:
+
+```bash
+conda run --no-capture-output -n n4s_env python3 cyberattacks_module.py --feature sniffing --log-file sniffed_data.jsonl
+```
+
+Since this attack generates no traffic of its own, it is invisible to traffic-based intrusion detection — a reminder that a shared, unauthenticated bus leaks everything it carries to any node attached to it.
+
+**Note:** To stop the attack, press `Ctrl+C` in the terminal where the command is running.
+
+## Experiment #6 — Intrusion Detection System (IDS)
 
 The intrusion detection module is extensible. The currently available algorithm is a simple statistical IDS that flags messages whose inter-arrival period deviates from the baseline. To see how to use it, run the following command:
 
@@ -512,7 +577,7 @@ You can also watch the IDS output during the fuzzy attack:
   </a>
 </p>
 
-## Experiment #4 — Collecting network traffic
+## Experiment #7 — Collecting network traffic
 
 Beyond observing live traffic, another benefit of the virtual CAN bus is the ability to record traffic logs for further analysis. Using the built-in `can-utils` tooling, this is as simple as:
 
