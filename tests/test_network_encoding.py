@@ -1,4 +1,5 @@
 """Unit tests for can_network/network.py — CARLA↔CAN value encoding and decoding."""
+import can
 import pytest
 from unittest.mock import MagicMock, patch
 
@@ -240,6 +241,48 @@ def test_recv_steer_max_byte_decodes_to_full_right(net_and_bus):
 
 
 # ---------------------------------------------------------------------------
+# Receive-path resilience against malicious / malformed frames
+# ---------------------------------------------------------------------------
+
+
+def test_recv_unknown_arbitration_id_does_not_crash(net_and_bus):
+    """An injected frame with an unknown ID (e.g. DoS flooding 0x000) is skipped.
+
+    Regression test: decode_message used to run before the ID was validated, so any
+    frame whose arbitration_id is absent from the DBC raised KeyError and crashed the
+    CARLA client's receive loop.
+    """
+    net, mock_bus = net_and_bus
+    bad = can.Message(arbitration_id=0x000, data=[0x00] * 6, is_extended_id=False)
+    # Must return normally (the controls object), not raise.
+    result = _recv_one_frame(net, mock_bus, bad)
+    assert result is net.recvd_controls
+
+
+def test_recv_unknown_id_then_valid_frame_is_still_processed(net_and_bus):
+    """After skipping an unknown ID, a following valid frame is still decoded."""
+    net, mock_bus = net_and_bus
+    bad = can.Message(arbitration_id=0x000, data=[0xFF] * 6, is_extended_id=False)
+    good = net._build_msg("THROTTLE", 255)
+    mock_bus.recv.side_effect = [bad, good, None]
+    result = net.recv_msg()
+    assert result.throttle == pytest.approx(1.0)
+
+
+def test_recv_known_id_with_wrong_dlc_does_not_crash(net_and_bus):
+    """A known ID carrying a malformed payload (wrong DLC) is skipped, not fatal.
+
+    Mirrors a fabricated/fuzzed frame: the ID is legitimate but the byte count does not
+    match the DBC, so decode_message raises — it must be caught and skipped.
+    """
+    net, mock_bus = net_and_bus
+    throttle_id = net.db.get_message_by_name("THROTTLE").frame_id
+    malformed = can.Message(arbitration_id=throttle_id, data=[0x01], is_extended_id=False)
+    result = _recv_one_frame(net, mock_bus, malformed)
+    assert result is net.recvd_controls
+
+
+# ---------------------------------------------------------------------------
 # Sensor encoding — GNSS
 # ---------------------------------------------------------------------------
 
@@ -257,6 +300,27 @@ def test_gnss_encoding_round_trip(sensor_net_and_bus, lat, lon):
     decoded = _decode_last_sent(net, mock_bus)
     assert decoded["GNSS_LAT_signal"] == pytest.approx(lat, abs=1e-6)
     assert decoded["GNSS_LON_signal"] == pytest.approx(lon, abs=1e-6)
+
+
+@pytest.mark.parametrize("lat, lon, exp_lat, exp_lon", [
+    (220.0, 10.0, 90.0, 10.0),      # latitude above +90 clamped
+    (-120.0, 0.0, -90.0, 0.0),      # latitude below -90 clamped
+    (0.0, 300.0, 0.0, 180.0),       # longitude above +180 clamped
+    (0.0, -250.0, 0.0, -180.0),     # longitude below -180 clamped
+])
+def test_gnss_out_of_range_is_clamped_and_still_sent(sensor_net_and_bus, lat, lon, exp_lat, exp_lon):
+    """Out-of-range lat/lon are clamped so a GNSS frame is always transmitted.
+
+    Regression test: CARLA's geo transform can produce values outside the DBC signal
+    range; encode() then raised inside the sensor callback and the frame was silently
+    dropped, making the sniffer intermittently miss the GPS position.
+    """
+    net, mock_bus = sensor_net_and_bus
+    net.send_gnss_msg(lat, lon)
+    mock_bus.send.assert_called_once()
+    decoded = _decode_last_sent(net, mock_bus)
+    assert decoded["GNSS_LAT_signal"] == pytest.approx(exp_lat, abs=1e-6)
+    assert decoded["GNSS_LON_signal"] == pytest.approx(exp_lon, abs=1e-6)
 
 
 # ---------------------------------------------------------------------------

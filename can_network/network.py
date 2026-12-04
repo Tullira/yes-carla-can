@@ -1,4 +1,5 @@
 import can
+import cantools
 import carla
 
 from can_network.dbc import load_and_validate, REQUIRED_SIGNALS, LIGHT_SIGNALS, SENSOR_MESSAGES
@@ -106,6 +107,14 @@ class CAN_Network(object):
     # ------------------------------------------------------------------
 
     def send_gnss_msg(self, lat, lon):
+        # CARLA's local->geo transform can yield latitude/longitude values outside the
+        # physical range on some maps (the georeference is arbitrary), which makes the
+        # DBC signal encode() raise an out-of-range error. Because this runs inside the
+        # GNSS sensor callback, that exception silently drops the frame, so the sniffer
+        # "sometimes catches, sometimes doesn't". Clamp to the DBC signal range so a
+        # GNSS frame is always transmitted.
+        lat = max(-90.0, min(90.0, lat))
+        lon = max(-180.0, min(180.0, lon))
         self.bus.send(self._build_sensor_msg("GNSS", {
             "GNSS_LAT_signal": lat,
             "GNSS_LON_signal": lon,
@@ -173,12 +182,22 @@ class CAN_Network(object):
         except can.CanOperationError:
             return self.recvd_controls
         while recv_msg is not None:
-            data = self.db.decode_message(recv_msg.arbitration_id, recv_msg.data)
-
+            # Resolve the DBC message BEFORE decoding. An attacker can inject frames with
+            # an arbitration ID that is not in the schema (e.g. the DoS attack floods
+            # 0x000) — decoding those first would raise and crash the CARLA client.
             try:
                 dbc_msg = self.db.get_message_by_frame_id(recv_msg.arbitration_id)
             except KeyError:
                 print(f"[CAN] INFO: Received unknown arbitration_id 0x{recv_msg.arbitration_id:X}, skipping")
+                recv_msg = self.bus.recv(timeout=0)
+                continue
+
+            # Known ID but the payload may still be malformed (wrong DLC or undecodable
+            # bytes), e.g. a fabricated/fuzzed frame. Skip it instead of crashing.
+            try:
+                data = self.db.decode_message(recv_msg.arbitration_id, recv_msg.data)
+            except (cantools.database.DecodeError, ValueError) as exc:
+                print(f"[CAN] INFO: Could not decode 0x{recv_msg.arbitration_id:X} ({exc}); skipping")
                 recv_msg = self.bus.recv(timeout=0)
                 continue
 

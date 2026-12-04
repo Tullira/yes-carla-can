@@ -18,7 +18,7 @@ The platform is composed of the following modules:
 - **CAN DBC Network Configuration** — a DBC file (`data/carla.dbc`) that defines the message IDs, signal encoding, and transmission periods for the virtual network. It is the single source of truth for the CAN message schema used across all modules.
 - **CARLA Client Module** (`CARLA_client_module.py`) — connects to the CARLA simulator server, spawns the ego vehicle, and attaches the sensors used in the simulation: collision, GNSS, IMU, lane invasion, and radar.
 - **Vehicle Controls Module** (`vehicle_controls_module.py`) — captures keyboard inputs and translates them into CAN frames according to the DBC schema, publishing them onto `vcan0` to control the simulated vehicle.
-- **Cyberattacks Module** (`cyberattacks_module.py`) — injects malicious CAN frames onto the bus. Supports Denial-of-Service (DoS) flooding and reverse-engineering-based feature spoofing (e.g. forcing hand brake or lights).
+- **Cyberattacks Module** (`cyberattacks_module.py`) — injects malicious CAN frames onto the bus. Supports Denial-of-Service (DoS) flooding, reverse-engineering-based feature spoofing (e.g. forcing hand brake or lights), a J1939 Request Overwhelming attack (availability) that floods a victim ECU with request frames, and two passive confidentiality attacks: Communication Surveillance (C1) and Privacy Leakage (C2).
 - **Intrusion Detection Module** (`intrusion_detection_module.py`) — listens to `vcan0` in real time and applies statistical detection algorithms to identify anomalous traffic patterns and raise alerts.
 
 The network node modules (CARLA client, vehicle controls, cyberattacks and intrusion detection) run concurrently on a single machine, making experiments fully self-contained and reproducible. Each layer is also independently extensible — new attack types, detection algorithms, or vehicle configurations can be integrated by following the existing module structure.
@@ -49,7 +49,9 @@ yes-carla-can/
 │
 ├── attacks/                      # Attack algorithm implementations
 │   ├── denial_of_service.py      #   DoS flooding attack
-│   └── reverse_engineering.py    #   Feature spoofing via reverse-engineered CAN IDs
+│   ├── reverse_engineering.py    #   Feature spoofing via reverse-engineered CAN IDs
+│   ├── request_overwhelming.py   #   J1939 request builders for the Request Overwhelming attack
+│   └── privacy_leakage.py        #   Location/behaviour targets for the Privacy Leakage attack (C2)
 │
 ├── can_network/                  # CAN network abstraction layer
 │   ├── dbc.py                    #   DBC loading, validation, and message definitions
@@ -391,19 +393,29 @@ The output should look like the following:
 ```bash
 CAN network attacks CLI
 usage: cyberattacks_module.py [-h]
-                              [--feature {hand_brake,doors,reverse,high_beam,internal_lights,low_beam,fog_lights,lights_off,position_lights,left_blink,right_blink,fuzzy,denial_of_service}]
-                              [--period PERIOD]
+                              [--feature {hand_brake,doors,reverse,high_beam,internal_lights,low_beam,fog_lights,lights_off,position_lights,left_blink,right_blink,fuzzy,denial_of_service,request_overwhelming,communication_surveillance,privacy_leakage}]
+                              [--period PERIOD] [--vcan VCAN] [--dbc DBC]
+                              [--log-file LOG_FILE] [--pgn PGN]
+                              [--dest-addr DEST_ADDR] [--source-addr SOURCE_ADDR]
+                              [--priority PRIORITY]
 
 Perform CAN network attacks.
 
 optional arguments:
   -h, --help            show this help message and exit
-  --feature {hand_brake,doors,reverse,high_beam,internal_lights,low_beam,fog_lights,lights_off,position_lights,left_blink,right_blink,fuzzy,denial_of_service}
-                        Feature to attack
+  --feature {hand_brake,doors,reverse,high_beam,internal_lights,low_beam,fog_lights,lights_off,position_lights,left_blink,right_blink,fuzzy,denial_of_service,request_overwhelming,communication_surveillance,privacy_leakage}
+                        Feature/attack to run
   --period PERIOD       Period between messages in seconds
+  --vcan VCAN           CAN interface for the attacker bus (default: vcan1)
+  --dbc DBC             passive attacks: DBC used to decode/name frames
+  --log-file LOG_FILE   passive attacks: append captured data as JSON lines
+  --pgn PGN             request_overwhelming only: PGN name or number to request
+  --dest-addr DEST_ADDR request_overwhelming only: victim J1939 address
+  --source-addr SOURCE_ADDR  request_overwhelming only: attacker J1939 address
+  --priority PRIORITY   request_overwhelming only: J1939 priority 0-7
 ```
 
-This lists all available attacks. Attacks that correspond directly to a vehicle function (e.g., `hand_brake`, `doors`) are spoofing attacks targeting those features. You also need to specify `--period`, which defines the time interval between attack messages sent onto the virtual CAN network.
+This lists all available attacks. Attacks that correspond directly to a vehicle function (e.g., `hand_brake`, `doors`) are spoofing attacks targeting those features. You also need to specify `--period`, which defines the time interval between attack messages sent onto the virtual CAN network. The additional `request_overwhelming`, `communication_surveillance`, and `privacy_leakage` attacks are described in Experiments #3, #4, and #5.
 
 To perform the `hand_brake` spoofing attack, run the following command:
 
@@ -445,7 +457,53 @@ As a result, various vehicle functions are triggered without any keyboard input.
 
 As shown in the video, once the attack starts, vehicle functions such as doors and lights are activated randomly.
 
-## Experiment #3 — Intrusion Detection System (IDS)
+## Experiment #3 — Request Overwhelming attack (Availability, J1939)
+
+The request overwhelming attack targets **availability** by abusing the request-response pattern of the SAE J1939 protocol (built on top of 29-bit extended CAN identifiers). The attacker floods a victim ECU with J1939 **Request** frames: each request is cheap to send, but forces the victim to assemble and broadcast the requested parameter group (PGN) in response. By repeating the request as fast as possible, the victim is kept busy answering requests and misses the real-time deadlines of its main function. The J1939 frame builders are defined in `attacks/request_overwhelming.py`.
+
+Each attack frame is a J1939 Request (PGN 59904, `PF = 0xEA`) whose 29-bit identifier encodes the priority, the destination (victim) address, and the source (attacker) address, and whose 3-byte payload carries the PGN being requested (little-endian). For example, to overwhelm the engine ECU (address `0x00`) with requests for engine temperature:
+
+```bash
+conda run --no-capture-output -n n4s_env python3 cyberattacks_module.py --feature request_overwhelming --pgn engine_temperature --dest-addr 0x00 --period 0
+```
+
+`--pgn` accepts a catalog name (`engine_temperature`, `engine_speed`, `vehicle_speed`, `fuel_economy`, `engine_hours`, `component_id`) or a raw number (`65262` or `0xFEEE`). You can also set `--source-addr` and `--priority`. Use `--period 0` to send the request as fast as possible for maximum pressure on the victim. With the defaults above the frames carry the well-known request identifier `0x18EA00FA`.
+
+**Note:** To stop the attack, press `Ctrl+C` in the terminal where the command is running.
+
+## Experiment #4 — Communication Surveillance attack (Confidentiality — C1)
+
+The communication surveillance attack targets **confidentiality** through passive traffic analysis. Instead of decoding one specific signal, it monitors the **whole bus** and builds a live map of the communication: for every CAN ID it tracks how many frames were seen, their mean inter-arrival time, and the last payload. This metadata alone fingerprints the network — which ECUs are active, how fast each one transmits, and when event messages appear (for example, an event ID showing up when a door opens). It never transmits a frame, so it reads the victim bus `vcan0` by default.
+
+```bash
+conda run --no-capture-output -n n4s_env python3 cyberattacks_module.py --feature communication_surveillance
+```
+
+The module prints a live, continuously updated table sorted by frame count, resolving known IDs to their DBC names (via `--dbc`) and flagging unknown IDs. To record the full capture — every observed frame as a JSON line — add `--log-file`:
+
+```bash
+conda run --no-capture-output -n n4s_env python3 cyberattacks_module.py --feature communication_surveillance --log-file capture.jsonl
+```
+
+**Note:** To stop the attack, press `Ctrl+C` in the terminal where the command is running.
+
+## Experiment #5 — Privacy Leakage attack (Confidentiality — C2)
+
+The privacy leakage attack targets **confidentiality** by reconstructing personal information about the driver over time. It passively decodes the location message to rebuild the vehicle's **GPS trajectory** (route, total distance travelled, and bounding box of the area visited) and decodes the control messages to build a **driver behaviour profile** (throttle, brake, and steering usage). The location/behaviour targets are defined in `attacks/privacy_leakage.py`. Like the other confidentiality attacks, it only listens, so it reads `vcan0` by default.
+
+```bash
+conda run --no-capture-output -n n4s_env python3 cyberattacks_module.py --feature privacy_leakage
+```
+
+The live panel shows the number of GPS fixes, the start and current position, the distance travelled (computed with the haversine formula), the bounding box of the route, and the behaviour aggregates. To exfiltrate the reconstructed route, add `--log-file` — each GPS fix is appended as a JSON line with its running distance:
+
+```bash
+conda run --no-capture-output -n n4s_env python3 cyberattacks_module.py --feature privacy_leakage --log-file route.jsonl
+```
+
+**Note:** To stop the attack, press `Ctrl+C` in the terminal where the command is running.
+
+## Experiment #6 — Intrusion Detection System (IDS)
 
 The intrusion detection module is extensible. The currently available algorithm is a simple statistical IDS that flags messages whose inter-arrival period deviates from the baseline. To see how to use it, run the following command:
 
@@ -512,7 +570,7 @@ You can also watch the IDS output during the fuzzy attack:
   </a>
 </p>
 
-## Experiment #4 — Collecting network traffic
+## Experiment #7 — Collecting network traffic
 
 Beyond observing live traffic, another benefit of the virtual CAN bus is the ability to record traffic logs for further analysis. Using the built-in `can-utils` tooling, this is as simple as:
 
